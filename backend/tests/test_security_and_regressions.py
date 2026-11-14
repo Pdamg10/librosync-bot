@@ -634,4 +634,142 @@ def test_sqlite_seed_catalog_restores_only_when_empty(tmp_path):
         assert count == 2
 
 
+def test_download_query_variants_and_book_title_extraction():
+    from app.services.book_download_service import (
+        _is_valid_book_result,
+        build_query_variants,
+        clean_book_title_and_author,
+        parse_archive_filename_metadata,
+        split_title_author_query,
+    )
+
+    # 1. Separación de consulta compuesta "Título - Autor" y variantes de búsqueda
+    t_part, a_part = split_title_author_query(
+        "Te sigo buscando en las estrellas - felipe melendez"
+    )
+    assert t_part == "Te sigo buscando en las estrellas"
+    assert a_part == "felipe melendez"
+
+    variants = build_query_variants("Te sigo buscando en las estrellas - felipe melendez")
+    assert "Te sigo buscando en las estrellas" in variants
+    assert "sigo buscando estrellas" in variants
+    assert "buscando estrellas" in variants
+    assert "felipe melendez" in variants
+    assert "melendez" in variants
+
+    # 2. Cuando el item de Internet Archive tiene sólo el nombre del autor ("Brandon Sanderson EPUB"),
+    #    extrae el nombre real del libro desde el archivo.
+    title1, author1 = clean_book_title_and_author(
+        "Brandon Sanderson EPUB",
+        "Desconocido",
+        "Brandon Sanderson - [Mistborn 01] - The Final Empire - Brandon Sanderson.epub",
+    )
+    assert title1 == "Mistborn 01 - The Final Empire"
+    assert author1 == "Brandon Sanderson"
+
+    # 3. Archivos CamelCase en colecciones de autor ("GabrielGarciaMarquez-DelAmorYOtrosDemonios.EPUB")
+    title2, author2 = parse_archive_filename_metadata(
+        "GabrielGarciaMarquez-DelAmorYOtrosDemonios.EPUB"
+    )
+    assert title2 == "Del Amor Y Otros Demonios"
+    assert author2 == "Gabriel Garcia Marquez"
+
+    # 4. Metadatos invertidos en LibGen ("Apellido, Nombre - Título" con autor="Título")
+    title3, author3 = clean_book_title_and_author(
+        "Barrios, Enrique - Ami, El Niño de las Estrellas",
+        "Ami El Ni o De Las Estrellas",
+    )
+    assert title3 == "Ami, El Niño de las Estrellas"
+    assert author3 == "Enrique Barrios"
+
+    # 5. Limpieza de envoltorios spam, dominios y barra de editor
+    title4, author4 = clean_book_title_and_author(
+        "Downloaden Alcatraz vs. the Evil Librarians PDF Gratis - Brandon Sanderson",
+        "Brandon Sanderson",
+    )
+    assert title4 == "Alcatraz vs. the Evil Librarians"
+    assert author4 == "Brandon Sanderson"
+
+    title5, author5 = clean_book_title_and_author(
+        "The Far Right in Latin America / Cristóbal Rovira Kaltwasser",
+        "Cristóbal Rovira, Carlos Meléndez, Talita Tanscheit",
+    )
+    assert title5 == "The Far Right in Latin America"
+    assert "Carlos Meléndez" in author5
+
+    # 6. Filtrado de falsos libros (título idéntico al autor o expediente judicial 'v.')
+    assert _is_valid_book_result("Gabriel Garcia Marquez", "Gabriel Garcia Marquez") is False
+    assert _is_valid_book_result("Juan Felipe Melendez v. Eric Arnold", "Desconocido") is False
+    assert _is_valid_book_result("Cien Años de Soledad", "Gabriel García Márquez") is True
+
+
+@pytest.mark.asyncio
+async def test_internet_archive_unpacks_author_collection_and_skips_court_dockets(monkeypatch):
+    import httpx
+    from app.services import book_download_service
+
+    class FakeResp:
+        def __init__(self, status_code=200, json_data=None, text=""):
+            self.status_code = status_code
+            self._json = json_data or {}
+            self.text = text
+
+        def json(self):
+            return self._json
+
+    async def fake_get(self, url, params=None, timeout=None, **kwargs):
+        if "advancedsearch.php" in url:
+            return FakeResp(
+                200,
+                json_data={
+                    "response": {
+                        "docs": [
+                            {
+                                "identifier": "gov.uscourts.cacb.1934990",
+                                "title": "Felipe Melendez",
+                                "creator": None,
+                                "collection": ["usfederalcourts"],
+                            },
+                            {
+                                "identifier": "autor-pack",
+                                "title": "Felipe Melendez EPUB",
+                                "creator": None,
+                                "language": "spa",
+                                "collection": ["opensource"],
+                            },
+                        ]
+                    }
+                },
+            )
+        if "archive.org/download/autor-pack/" in url:
+            html = """
+            <table class="directory-listing-table">
+              <tr>
+                <td><a href="Felipe%20Melendez%20-%20Te%20sigo%20buscando%20en%20las%20estrellas.epub">f1</a></td>
+                <td>2024</td>
+                <td>1.2M</td>
+              </tr>
+              <tr>
+                <td><a href="Felipe%20Melendez%20-%20Cartas%20al%20universo.epub">f2</a></td>
+                <td>2024</td>
+                <td>950K</td>
+              </tr>
+            </table>
+            """
+            return FakeResp(200, text=html)
+        return FakeResp(404)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+
+    results = await book_download_service.search_internet_archive("felipe melendez", limit=5)
+    titles = [r["title"] for r in results]
+    authors = {r["author"] for r in results}
+
+    assert "Felipe Melendez" not in titles
+    assert "Te sigo buscando en las estrellas" in titles
+    assert "Cartas al universo" in titles
+    assert authors == {"Felipe Melendez"}
+
+
+
 
